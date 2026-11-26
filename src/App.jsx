@@ -6,6 +6,12 @@ import {
 import { AudioEngine, startRecording } from './audio/engine';
 import { encodeWAV } from './audio/wav';
 import { saveProject, loadProject } from './audio/db';
+import {
+  CONNECT_URL, CLOUD_PROJECT_NAME, MERCH_URL, TAPIN_WEB_BASE,
+  extractTokenFromHash, getStoredToken, clearStoredToken,
+  validateToken, fetchCloudProjects, saveProjectToCloud,
+  serializeProject, deserializeProject, toMs,
+} from './tapin';
 import Waveform from './components/Waveform';
 
 const PX_PER_SEC = 48;
@@ -66,6 +72,11 @@ export default function App() {
   const [drag, setDrag] = useState(null); // { clipId, trackId, startX, origStart }
   const [buffersVersion, setBuffersVersion] = useState(0);
   const [loaded, setLoaded] = useState(false);
+  const [user, setUser] = useState(null); // Tap In username when signed in, else null
+  const [authReady, setAuthReady] = useState(false);
+  const authRef = useRef({ token: null, username: null });
+  const cloudRef = useRef({ lastSavedAt: 0, inFlight: false });
+  const loadStartedRef = useRef(false);
 
   const selectedTrack = tracks.find((t) => t.id === selectedTrackId) || tracks[0];
   const projectEnd = useMemo(() => {
@@ -76,11 +87,57 @@ export default function App() {
     return end;
   }, [tracks]);
 
-  // ---------- Load saved project on mount ----------
+  // ---------- Tap In sign-in (token from authorize redirect, or stored) ----------
   useEffect(() => {
     (async () => {
+      let token = extractTokenFromHash();
+      if (!token) token = getStoredToken();
+      if (token) {
+        const username = await validateToken(token);
+        if (username) {
+          authRef.current = { token, username };
+          setUser(username);
+        } else {
+          clearStoredToken(); // bad/expired token — signed out, local work untouched
+        }
+      }
+      setAuthReady(true);
+    })();
+  }, []);
+
+  // ---------- Load saved project on mount (local + cloud merge when signed in) ----------
+  useEffect(() => {
+    if (!authReady || loadStartedRef.current) return;
+    loadStartedRef.current = true;
+    (async () => {
       try {
-        const data = await loadProject();
+        let data = await loadProject();
+        let restoredFromCloud = false;
+        // Cloud merge, signed in only. Cloud wins when newer, local wins
+        // when newer (then pushed up) or when the cloud has no copy yet.
+        // Any cloud failure leaves the local project untouched.
+        const auth = authRef.current;
+        if (auth.token) {
+          try {
+            const projects = await fetchCloudProjects(auth.token);
+            const mine = projects.find((p) => p.name === CLOUD_PROJECT_NAME);
+            const localTs = data && data.savedAt ? data.savedAt : 0;
+            const cloudTs = mine ? toMs(mine.updatedAt) : 0;
+            if (mine && mine.data && cloudTs > localTs) {
+              const cloudData = await deserializeProject(mine.data);
+              if (cloudData && Array.isArray(cloudData.tracks) && cloudData.tracks.length) {
+                data = cloudData;
+                restoredFromCloud = true;
+                await saveProject(data); // persist the cloud copy locally
+                cloudRef.current.lastSavedAt = cloudData.savedAt || 0;
+              }
+            } else if (data && (!mine || localTs >= cloudTs)) {
+              await pushToCloud(data); // local is newer, or cloud lacks it
+            }
+          } catch (e) {
+            // Cloud unreachable — keep working locally.
+          }
+        }
         if (!data || !Array.isArray(data.tracks) || !data.tracks.length) {
           setLoaded(true);
           return;
@@ -113,7 +170,11 @@ export default function App() {
           );
           setMessage({ type: 'error', text: `Project restored — ${dropped} clip(s) could not be decoded and were removed.` });
         } else {
-          setSaveNote('Project restored from this device.');
+          setSaveNote(
+            restoredFromCloud
+              ? 'Project restored from your Tap In cloud.'
+              : 'Project restored from this device.',
+          );
         }
         setBuffersVersion((v) => v + 1);
       } catch (e) {
@@ -122,20 +183,58 @@ export default function App() {
         setLoaded(true);
       }
     })();
-  }, []);
+  }, [authReady]);
+
+  // ---------- Cloud sync (signed in only; local save always happens first) ----------
+  // Pushes the project to the Tap In cloud. Returns true on a confirmed
+  // cloud save, false otherwise — the local copy is never touched here, so
+  // a failed cloud call can never lose work.
+  async function pushToCloud(project) {
+    const auth = authRef.current;
+    if (!auth.token || !project) return false;
+    if (cloudRef.current.inFlight) return false;
+    if (project.savedAt && project.savedAt <= cloudRef.current.lastSavedAt) return true;
+    cloudRef.current.inFlight = true;
+    try {
+      const data = await serializeProject(project);
+      const updatedAt = new Date(project.savedAt || Date.now()).toISOString();
+      await saveProjectToCloud(auth.token, CLOUD_PROJECT_NAME, data, updatedAt);
+      cloudRef.current.lastSavedAt = project.savedAt || Date.now();
+      return true;
+    } catch (e) {
+      return false; // backend down / 401 — local copy is safe, keep working
+    } finally {
+      cloudRef.current.inFlight = false;
+    }
+  }
+
+  function signOut() {
+    clearStoredToken();
+    authRef.current = { token: null, username: null };
+    cloudRef.current.lastSavedAt = 0;
+    setUser(null);
+    setMessage({ type: 'ok', text: 'Signed out of Tap In — your projects stay saved on this device.' });
+  }
 
   // ---------- Autosave (debounced) ----------
   useEffect(() => {
     if (!loaded) return;
     const t = setTimeout(() => {
-      saveProject({
+      const project = {
         version: 1,
         savedAt: Date.now(),
         master: { volume: masterVol, muted: masterMuted, loop },
         tracks,
         library,
-      })
-        .then(() => setSaveNote('Autosaved ' + new Date().toLocaleTimeString()))
+      };
+      saveProject(project)
+        .then(async () => {
+          setSaveNote('Autosaved ' + new Date().toLocaleTimeString());
+          if (authRef.current.token) {
+            const synced = await pushToCloud(project);
+            if (synced) setSaveNote('Autosaved + synced to cloud ' + new Date().toLocaleTimeString());
+          }
+        })
         .catch(() => {});
     }, 1500);
     return () => clearTimeout(t);
@@ -434,15 +533,26 @@ export default function App() {
   // ---------- Save / export ----------
   async function saveNow() {
     try {
-      await saveProject({
+      const project = {
         version: 1,
         savedAt: Date.now(),
         master: { volume: masterVol, muted: masterMuted, loop },
         tracks,
         library,
-      });
+      };
+      await saveProject(project);
       setSaveNote('Saved ' + new Date().toLocaleTimeString());
-      setMessage({ type: 'ok', text: 'Project saved on this device.' });
+      if (authRef.current.token) {
+        const synced = await pushToCloud(project);
+        setMessage({
+          type: 'ok',
+          text: synced
+            ? 'Project saved on this device and synced to your Tap In cloud.'
+            : 'Project saved on this device. (Cloud sync failed — your local copy is safe.)',
+        });
+      } else {
+        setMessage({ type: 'ok', text: 'Project saved on this device.' });
+      }
     } catch (e) {
       setMessage({ type: 'error', text: 'Save failed: ' + e.message });
     }
@@ -562,6 +672,23 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      <div className="trifecta-bar">
+        <nav className="trifecta-links" aria-label="Trifecta apps">
+          <a href={TAPIN_WEB_BASE} target="_blank" rel="noreferrer">Tap In</a>
+          <a href={MERCH_URL} target="_blank" rel="noreferrer">Dolo45 Merch</a>
+        </nav>
+        <div className="auth-box">
+          {user ? (
+            <>
+              <span className="auth-status">Signed in as {user}</span>
+              <button className="btn" onClick={signOut}>Sign out</button>
+            </>
+          ) : (
+            <a className="btn btn-gold" href={CONNECT_URL}>Sign in with Tap In</a>
+          )}
+        </div>
+      </div>
 
       <div className="transport">
         <button

@@ -3,16 +3,17 @@ import {
   Play, Pause, Square, Repeat, Mic, Upload, Download, Save, Plus,
   Trash2, Volume2, VolumeX, Star, Search, Music, X,
 } from 'lucide-react';
-import { AudioEngine, startRecording } from './audio/engine';
+import { AudioEngine, startRecording, subscribeMicStatus, getMicStatus, pickMicrophone, watchMicDevices } from './audio/engine';
 import { encodeWAV } from './audio/wav';
-import { saveProject, loadProject } from './audio/db';
+import { saveProject, loadProject, listSongs, loadSong, deleteSong, renameSong, DEFAULT_SONG_NAME } from './audio/db';
 import {
-  CONNECT_URL, CLOUD_PROJECT_NAME, MERCH_URL, TAPIN_WEB_BASE,
+  CONNECT_URL, MERCH_URL, TAPIN_WEB_BASE,
   extractTokenFromHash, getStoredToken, clearStoredToken,
-  validateToken, fetchCloudProjects, saveProjectToCloud,
+  validateToken, fetchCloudProjects, saveProjectToCloud, deleteCloudProject,
   serializeProject, deserializeProject, toMs,
 } from './tapin';
 import Waveform from './components/Waveform';
+import SongList from './components/SongList';
 
 const PX_PER_SEC = 48;
 const TRACK_COLORS = ['#d4af37', '#e05252', '#2ea8a0', '#7a5cff', '#3e9e4d', '#e07ab8', '#e08a3c'];
@@ -70,15 +71,21 @@ export default function App() {
   const [exporting, setExporting] = useState(false);
   const [previewId, setPreviewId] = useState(null);
   const [drag, setDrag] = useState(null); // { clipId, trackId, startX, origStart }
+  const dragRef = useRef(null); // live mirror of drag (pointer Y is tracked here, not in state)
+  const tracksRef = useRef(null); // live mirror of tracks for the drag handler
   const [buffersVersion, setBuffersVersion] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [user, setUser] = useState(null); // Tap In username when signed in, else null
   const [authReady, setAuthReady] = useState(false);
+  const [songs, setSongs] = useState([]); // [{ name, source: 'local' | 'cloud' | 'both' }]
+  const [currentSong, setCurrentSong] = useState(DEFAULT_SONG_NAME);
+  const [micLabel, setMicLabel] = useState(null); // { label, kind } — active mic, or null while checking
   const authRef = useRef({ token: null, username: null });
-  const cloudRef = useRef({ lastSavedAt: 0, inFlight: false });
+  const cloudRef = useRef({ lastSavedAtByName: {}, inFlight: false });
   const loadStartedRef = useRef(false);
 
   const selectedTrack = tracks.find((t) => t.id === selectedTrackId) || tracks[0];
+  tracksRef.current = tracks; // drag handler reads the live track list
   const projectEnd = useMemo(() => {
     let end = 30;
     for (const t of tracks) {
@@ -97,13 +104,69 @@ export default function App() {
         if (username) {
           authRef.current = { token, username };
           setUser(username);
-        } else {
-          clearStoredToken(); // bad/expired token — signed out, local work untouched
+        } else if (username === false) {
+          // 401/403 — the Tap In session expired. Clear it and say so;
+          // the local work is untouched.
+          clearStoredToken();
+          setMessage({ type: 'error', text: 'Your Tap In session expired — sign in again to sync songs to the cloud. Your work on this device is untouched.' });
         }
+        // null = backend unreachable — stay signed out quietly, keep working locally.
       }
       setAuthReady(true);
     })();
   }, []);
+
+  // ---------- Mic status line (auto-picked mic, no picker) ----------
+  useEffect(() => {
+    watchMicDevices();
+    const unsub = subscribeMicStatus((s) => setMicLabel(s));
+    const s = getMicStatus();
+    if (s.label || s.kind === 'none') setMicLabel(s);
+    // Enumerate once on mount so the status line can show a mic before
+    // the first take (labels stay blank until permission is granted).
+    pickMicrophone().catch(() => {});
+    return unsub;
+  }, []);
+
+  // Decode a saved song's blobs into playable buffers and put it on
+  // screen. Used by the mount load and by opening another song.
+  async function loadProjectIntoState(data, restoredFromCloud) {
+    setTracks(data.tracks);
+    setLibrary(Array.isArray(data.library) ? data.library : []);
+    if (data.master) {
+      setMasterVol(data.master.volume ?? 0.8);
+      setMasterMuted(!!data.master.muted);
+      setLoop(!!data.master.loop);
+    }
+    setSelectedTrackId(data.tracks[0].id);
+    const engine = engineRef.current;
+    let dropped = 0;
+    for (const t of data.tracks) {
+      for (const c of t.clips) {
+        if (!c.blob) { dropped += 1; continue; }
+        try {
+          buffersRef.current.set(c.id, await engine.decodeBlob(c.blob));
+        } catch (e) { dropped += 1; }
+      }
+    }
+    for (const b of data.library || []) {
+      if (!b.blob) continue;
+      try { libBuffersRef.current.set(b.id, await engine.decodeBlob(b.blob)); } catch (e) { /* skip */ }
+    }
+    if (dropped > 0) {
+      setTracks((prev) =>
+        prev.map((t) => ({ ...t, clips: t.clips.filter((c) => buffersRef.current.has(c.id)) })),
+      );
+      setMessage({ type: 'error', text: `Project restored — ${dropped} clip(s) could not be decoded and were removed.` });
+    } else {
+      setSaveNote(
+        restoredFromCloud
+          ? 'Project restored from your Tap In cloud.'
+          : 'Project restored from this device.',
+      );
+    }
+    setBuffersVersion((v) => v + 1);
+  }
 
   // ---------- Load saved project on mount (local + cloud merge when signed in) ----------
   useEffect(() => {
@@ -112,15 +175,24 @@ export default function App() {
     (async () => {
       try {
         let data = await loadProject();
+        let currentName = (data && data.name) || DEFAULT_SONG_NAME;
         let restoredFromCloud = false;
-        // Cloud merge, signed in only. Cloud wins when newer, local wins
-        // when newer (then pushed up) or when the cloud has no copy yet.
-        // Any cloud failure leaves the local project untouched.
+        // Cloud list, signed in only. Any failure leaves local work untouched.
+        let cloudProjects = [];
         const auth = authRef.current;
         if (auth.token) {
           try {
-            const projects = await fetchCloudProjects(auth.token);
-            const mine = projects.find((p) => p.name === CLOUD_PROJECT_NAME);
+            cloudProjects = await fetchCloudProjects(auth.token);
+          } catch (e) {
+            if (e && e.status === 401) handleExpiredSession();
+          }
+        }
+        // Merge the last-opened song with its cloud copy: cloud wins when
+        // newer, local wins when newer (then pushed up) or when the cloud
+        // has no copy yet. Local work is never hidden by signing in.
+        if (auth.token && cloudProjects.length) {
+          try {
+            const mine = cloudProjects.find((p) => p.name === currentName);
             const localTs = data && data.savedAt ? data.savedAt : 0;
             const cloudTs = mine ? toMs(mine.updatedAt) : 0;
             if (mine && mine.data && cloudTs > localTs) {
@@ -128,55 +200,49 @@ export default function App() {
               if (cloudData && Array.isArray(cloudData.tracks) && cloudData.tracks.length) {
                 data = cloudData;
                 restoredFromCloud = true;
-                await saveProject(data); // persist the cloud copy locally
-                cloudRef.current.lastSavedAt = cloudData.savedAt || 0;
+                await saveProject(data);
+                cloudRef.current.lastSavedAtByName[currentName] = cloudData.savedAt || 0;
               }
             } else if (data && (!mine || localTs >= cloudTs)) {
-              await pushToCloud(data); // local is newer, or cloud lacks it
+              await pushToCloud(data);
             }
           } catch (e) {
             // Cloud unreachable — keep working locally.
           }
         }
+        // No local project at all (fresh device / second device): pull the
+        // newest cloud song instead of starting empty.
+        if ((!data || !Array.isArray(data.tracks) || !data.tracks.length) && cloudProjects.length) {
+          const newest = cloudProjects[0];
+          if (newest && newest.data) {
+            try {
+              const cloudData = await deserializeProject(newest.data);
+              if (cloudData && Array.isArray(cloudData.tracks) && cloudData.tracks.length) {
+                data = cloudData;
+                currentName = newest.name;
+                restoredFromCloud = true;
+                await saveProject(data);
+                cloudRef.current.lastSavedAtByName[currentName] = cloudData.savedAt || 0;
+              }
+            } catch (e) { /* stay empty */ }
+          }
+        }
+        // Song list: local index + cloud names.
+        const localNames = await listSongs();
+        const names = [...localNames];
+        for (const p of cloudProjects) if (!names.includes(p.name)) names.push(p.name);
+        setSongs(names.map((n) => ({
+          name: n,
+          source: cloudProjects.some((p) => p.name === n)
+            ? (localNames.includes(n) ? 'both' : 'cloud')
+            : 'local',
+        })));
+        setCurrentSong(currentName);
         if (!data || !Array.isArray(data.tracks) || !data.tracks.length) {
           setLoaded(true);
           return;
         }
-        setTracks(data.tracks);
-        setLibrary(Array.isArray(data.library) ? data.library : []);
-        if (data.master) {
-          setMasterVol(data.master.volume ?? 0.8);
-          setMasterMuted(!!data.master.muted);
-          setLoop(!!data.master.loop);
-        }
-        setSelectedTrackId(data.tracks[0].id);
-        const engine = engineRef.current;
-        let dropped = 0;
-        for (const t of data.tracks) {
-          for (const c of t.clips) {
-            if (!c.blob) { dropped += 1; continue; }
-            try {
-              buffersRef.current.set(c.id, await engine.decodeBlob(c.blob));
-            } catch (e) { dropped += 1; }
-          }
-        }
-        for (const b of data.library || []) {
-          if (!b.blob) continue;
-          try { libBuffersRef.current.set(b.id, await engine.decodeBlob(b.blob)); } catch (e) { /* skip */ }
-        }
-        if (dropped > 0) {
-          setTracks((prev) =>
-            prev.map((t) => ({ ...t, clips: t.clips.filter((c) => buffersRef.current.has(c.id)) })),
-          );
-          setMessage({ type: 'error', text: `Project restored — ${dropped} clip(s) could not be decoded and were removed.` });
-        } else {
-          setSaveNote(
-            restoredFromCloud
-              ? 'Project restored from your Tap In cloud.'
-              : 'Project restored from this device.',
-          );
-        }
-        setBuffersVersion((v) => v + 1);
+        await loadProjectIntoState(data, restoredFromCloud);
       } catch (e) {
         setMessage({ type: 'error', text: 'Could not load the saved project: ' + e.message });
       } finally {
@@ -186,34 +252,207 @@ export default function App() {
   }, [authReady]);
 
   // ---------- Cloud sync (signed in only; local save always happens first) ----------
-  // Pushes the project to the Tap In cloud. Returns true on a confirmed
-  // cloud save, false otherwise — the local copy is never touched here, so
-  // a failed cloud call can never lose work.
+  // Pushes one song to the Tap In cloud. Returns true on a confirmed
+  // cloud save, false otherwise, or 'too-big' when the serialized song
+  // exceeds the cloud size guard — the local copy is never touched here,
+  // so a failed cloud call can never lose work.
+  //
+  // Size guard: Mongo caps a document at 16 MB and base64 inflates audio
+  // ~33%, so a serialized song over ~10 MB is refused with a clear
+  // message instead of a failed sync. (Blobs stay in the cloud JSON for
+  // now — no GridFS in this build.)
+  const MAX_CLOUD_JSON_BYTES = 10 * 1024 * 1024;
   async function pushToCloud(project) {
     const auth = authRef.current;
     if (!auth.token || !project) return false;
+    const name = project.name || DEFAULT_SONG_NAME;
     if (cloudRef.current.inFlight) return false;
-    if (project.savedAt && project.savedAt <= cloudRef.current.lastSavedAt) return true;
+    const lastSaved = cloudRef.current.lastSavedAtByName[name] || 0;
+    if (project.savedAt && project.savedAt <= lastSaved) return true;
     cloudRef.current.inFlight = true;
     try {
       const data = await serializeProject(project);
+      if (JSON.stringify(data).length > MAX_CLOUD_JSON_BYTES) return 'too-big';
       const updatedAt = new Date(project.savedAt || Date.now()).toISOString();
-      await saveProjectToCloud(auth.token, CLOUD_PROJECT_NAME, data, updatedAt);
-      cloudRef.current.lastSavedAt = project.savedAt || Date.now();
+      await saveProjectToCloud(auth.token, name, data, updatedAt);
+      cloudRef.current.lastSavedAtByName[name] = project.savedAt || Date.now();
       return true;
     } catch (e) {
-      return false; // backend down / 401 — local copy is safe, keep working
+      if (e && e.status === 401) handleExpiredSession();
+      return false; // backend down / timeout — local copy is safe, keep working
     } finally {
       cloudRef.current.inFlight = false;
     }
   }
 
+  // The Tap In JWT expired (or was revoked): drop the dead token and tell
+  // the user to sign in again. Local songs are untouched.
+  function handleExpiredSession() {
+    clearStoredToken();
+    authRef.current = { token: null, username: null };
+    cloudRef.current.lastSavedAtByName = {};
+    setUser(null);
+    setMessage({ type: 'error', text: 'Your Tap In session expired — sign in again to keep syncing songs to the cloud. Your songs are still saved on this device.' });
+  }
+
   function signOut() {
     clearStoredToken();
     authRef.current = { token: null, username: null };
-    cloudRef.current.lastSavedAt = 0;
+    cloudRef.current.lastSavedAtByName = {};
     setUser(null);
-    setMessage({ type: 'ok', text: 'Signed out of Tap In — your projects stay saved on this device.' });
+    setMessage({ type: 'ok', text: 'Signed out of Tap In — your songs stay saved on this device.' });
+  }
+
+  // ---------- Song switching (multi-song) ----------
+  // Snapshot the song currently on screen so switching songs never loses
+  // the last edits, even if the autosave timer has not fired yet.
+  function currentProjectSnapshot() {
+    return {
+      version: 1,
+      savedAt: Date.now(),
+      name: currentSong,
+      master: { volume: masterVol, muted: masterMuted, loop },
+      tracks,
+      library,
+    };
+  }
+
+  async function saveCurrentSong() {
+    try {
+      const project = currentProjectSnapshot();
+      await saveProject(project);
+      if (authRef.current.token) await pushToCloud(project);
+    } catch (e) { /* local save failure is reported by the autosave path */ }
+  }
+
+  // Load a song by name (local copy first, cloud copy when it is newer).
+  // Does NOT save the song currently on screen — callers that need that
+  // use openSong() instead.
+  async function loadSongByName(name) {
+    if (isPlaying) {
+      engineRef.current.stop();
+      setIsPlaying(false);
+    }
+    setPosition(0);
+    buffersRef.current.clear();
+    libBuffersRef.current.clear();
+    let data = await loadSong(name);
+    const auth = authRef.current;
+    if (auth.token) {
+      try {
+        const projects = await fetchCloudProjects(auth.token);
+        const mine = projects.find((p) => p.name === name);
+        const localTs = data && data.savedAt ? data.savedAt : 0;
+        const cloudTs = mine ? toMs(mine.updatedAt) : 0;
+        if (mine && mine.data && cloudTs > localTs) {
+          const cloudData = await deserializeProject(mine.data);
+          if (cloudData && Array.isArray(cloudData.tracks) && cloudData.tracks.length) {
+            data = cloudData;
+            await saveProject(data); // persist the cloud copy locally
+          }
+        }
+      } catch (e) {
+        if (e && e.status === 401) handleExpiredSession();
+        // Cloud unreachable — the local copy stands.
+      }
+    }
+    if (!data || !Array.isArray(data.tracks) || !data.tracks.length) {
+      setMessage({ type: 'error', text: `Could not open "${name}".` });
+      return false;
+    }
+    setCurrentSong(name);
+    await loadProjectIntoState(data, false);
+    setSaveNote(`Opened "${name}".`);
+    return true;
+  }
+
+  async function openSong(name) {
+    if (name === currentSong) return;
+    await saveCurrentSong();
+    await loadSongByName(name);
+  }
+
+  async function newSong(name) {
+    const base = (name || '').trim() || `Song ${songs.length + 1}`;
+    let finalName = base;
+    let n = 2;
+    while (songs.some((s) => s.name === finalName)) {
+      finalName = `${base} ${n}`;
+      n += 1;
+    }
+    await saveCurrentSong();
+    if (isPlaying) {
+      engineRef.current.stop();
+      setIsPlaying(false);
+    }
+    setPosition(0);
+    buffersRef.current.clear();
+    libBuffersRef.current.clear();
+    const fresh = [newTrack(1), newTrack(2)];
+    setTracks(fresh);
+    setLibrary([]);
+    setMasterVol(0.8);
+    setMasterMuted(false);
+    setLoop(false);
+    setSelectedTrackId(fresh[0].id);
+    setCurrentSong(finalName);
+    setSongs((prev) => [...prev, { name: finalName, source: authRef.current.token ? 'both' : 'local' }]);
+    const project = {
+      version: 1,
+      savedAt: Date.now(),
+      name: finalName,
+      master: { volume: 0.8, muted: false, loop: false },
+      tracks: fresh,
+      library: [],
+    };
+    await saveProject(project);
+    if (authRef.current.token) await pushToCloud(project);
+    setSaveNote(`New song "${finalName}" — autosaves on this device${authRef.current.token ? ' and syncs to cloud' : ''}.`);
+  }
+
+  async function renameSongHandler(oldName, newName) {
+    const clean = (newName || '').trim();
+    if (!clean || clean === oldName) return;
+    if (songs.some((s) => s.name === clean)) {
+      setMessage({ type: 'error', text: `A song named "${clean}" already exists.` });
+      return;
+    }
+    const ok = await renameSong(oldName, clean);
+    if (!ok) {
+      setMessage({ type: 'error', text: `Could not rename "${oldName}".` });
+      return;
+    }
+    setSongs((prev) => prev.map((s) => (s.name === oldName ? { ...s, name: clean } : s)));
+    if (currentSong === oldName) setCurrentSong(clean);
+    if (authRef.current.token) {
+      // The cloud has no rename — save under the new name, then delete the old one.
+      const data = await loadSong(clean);
+      if (data) await pushToCloud(data);
+      try {
+        await deleteCloudProject(authRef.current.token, oldName);
+      } catch (e) { /* old cloud copy may linger; the local rename stands */ }
+    }
+    setMessage({ type: 'ok', text: `Renamed to "${clean}".` });
+  }
+
+  async function deleteSongHandler(name) {
+    if (songs.length <= 1) {
+      setMessage({ type: 'error', text: 'Keep at least one song — create a new one first.' });
+      return;
+    }
+    await deleteSong(name);
+    if (authRef.current.token) {
+      try {
+        await deleteCloudProject(authRef.current.token, name);
+      } catch (e) { /* local delete stands; a stale cloud copy is harmless */ }
+    }
+    const remaining = songs.filter((s) => s.name !== name);
+    setSongs(remaining);
+    if (currentSong === name && remaining.length) {
+      // Load the next song directly — do NOT save the deleted song back.
+      await loadSongByName(remaining[0].name);
+    }
+    setMessage({ type: 'ok', text: `Deleted "${name}".` });
   }
 
   // ---------- Autosave (debounced) ----------
@@ -223,6 +462,7 @@ export default function App() {
       const project = {
         version: 1,
         savedAt: Date.now(),
+        name: currentSong,
         master: { volume: masterVol, muted: masterMuted, loop },
         tracks,
         library,
@@ -232,13 +472,14 @@ export default function App() {
           setSaveNote('Autosaved ' + new Date().toLocaleTimeString());
           if (authRef.current.token) {
             const synced = await pushToCloud(project);
-            if (synced) setSaveNote('Autosaved + synced to cloud ' + new Date().toLocaleTimeString());
+            if (synced === true) setSaveNote('Autosaved + synced to cloud ' + new Date().toLocaleTimeString());
+            else if (synced === 'too-big') setSaveNote('Autosaved on this device — song too big to sync to cloud.');
           }
         })
         .catch(() => {});
     }, 1500);
     return () => clearTimeout(t);
-  }, [tracks, library, masterVol, masterMuted, loop, loaded]);
+  }, [tracks, library, masterVol, masterMuted, loop, loaded, currentSong]);
 
   // ---------- Master volume/mute live ----------
   useEffect(() => { engineRef.current.setMasterVolume(masterVol); }, [masterVol]);
@@ -272,21 +513,46 @@ export default function App() {
     return () => clearInterval(t);
   }, [recording]);
 
-  // ---------- Clip drag (move) ----------
+  // ---------- Clip drag (move, including across tracks) ----------
+  // The pointer position is read live from the drag ref (not state), so
+  // fast moves are never missed waiting on a re-render. Pointer Y
+  // resolves the target lane with the same 84px-lane math the file-drop
+  // handler uses; the clip moves to that track on the fly and lands
+  // there on pointerup. The clip element also takes pointer capture so
+  // the drag keeps flowing even when the pointer leaves the clip.
   useEffect(() => {
     if (!drag) return;
     const move = (e) => {
-      const dx = (e.clientX - drag.startX) / PX_PER_SEC;
-      const ns = Math.max(0, Math.round((drag.origStart + dx) * 10) / 10);
-      setTracks((prev) =>
-        prev.map((t) =>
-          t.id === drag.trackId
-            ? { ...t, clips: t.clips.map((c) => (c.id === drag.clipId ? { ...c, start: ns } : c)) }
-            : t,
-        ),
-      );
+      const d = dragRef.current;
+      if (!d) return;
+      const ns = Math.max(0, Math.round((d.origStart + (e.clientX - d.startX) / PX_PER_SEC) * 10) / 10);
+      let targetTrackId = d.trackId;
+      const cur = tracksRef.current || [];
+      if (lanesRef.current && cur.length) {
+        const rect = lanesRef.current.getBoundingClientRect();
+        const idx = Math.max(0, Math.min(cur.length - 1, Math.floor((e.clientY - rect.top) / 84)));
+        if (cur[idx]) targetTrackId = cur[idx].id;
+      }
+      dragRef.current = { ...d, trackId: targetTrackId };
+      setTracks((prev) => {
+        let clip = null;
+        const stripped = prev.map((t) => {
+          if (t.id !== d.trackId) return t;
+          const found = t.clips.find((c) => c.id === d.clipId);
+          if (!found) return t;
+          clip = found;
+          return { ...t, clips: t.clips.filter((c) => c.id !== d.clipId) };
+        });
+        if (!clip) return prev;
+        return stripped.map((t) =>
+          t.id === targetTrackId ? { ...t, clips: [...t.clips, { ...clip, start: ns }] } : t,
+        );
+      });
     };
-    const up = () => setDrag(null);
+    const up = () => {
+      dragRef.current = null;
+      setDrag(null);
+    };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
     return () => {
@@ -496,9 +762,12 @@ export default function App() {
       setRecording({ trackId, startPos, startedAt: Date.now() });
       setMessage(null);
     } catch (err) {
+      const msg = err && err.message ? err.message : 'no mic';
       setMessage({
         type: 'error',
-        text: 'Microphone unavailable — allow mic access in your browser and try again. (' + (err && err.message ? err.message : 'no mic') + ')',
+        text: msg === 'No microphone found on this computer.'
+          ? 'No microphone found on this computer — plug in a mic and try again.'
+          : 'Microphone unavailable — allow mic access in your browser and try again. (' + msg + ')',
       });
     }
   }
@@ -536,6 +805,7 @@ export default function App() {
       const project = {
         version: 1,
         savedAt: Date.now(),
+        name: currentSong,
         master: { volume: masterVol, muted: masterMuted, loop },
         tracks,
         library,
@@ -545,13 +815,15 @@ export default function App() {
       if (authRef.current.token) {
         const synced = await pushToCloud(project);
         setMessage({
-          type: 'ok',
-          text: synced
-            ? 'Project saved on this device and synced to your Tap In cloud.'
-            : 'Project saved on this device. (Cloud sync failed — your local copy is safe.)',
+          type: synced === 'too-big' ? 'error' : 'ok',
+          text: synced === true
+            ? 'Song saved on this device and synced to your Tap In cloud.'
+            : synced === 'too-big'
+              ? 'Song too big to sync to the cloud — export the mixdown or delete takes to shrink it. It is still saved on this device.'
+              : 'Song saved on this device. (Cloud sync failed — your local copy is safe.)',
         });
       } else {
-        setMessage({ type: 'ok', text: 'Project saved on this device.' });
+        setMessage({ type: 'ok', text: 'Song saved on this device.' });
       }
     } catch (e) {
       setMessage({ type: 'error', text: 'Save failed: ' + e.message });
@@ -571,6 +843,12 @@ export default function App() {
       engine.ensure();
       const rendered = await engine.renderMixdown(tracks, buffersRef.current, projectEnd);
       const wav = encodeWAV(rendered);
+      // A WAV is at least a 44-byte header: anything that small means the
+      // render came back empty, so never claim success on it.
+      if (!wav || wav.size <= 44) {
+        setMessage({ type: 'error', text: 'Export produced an empty file — nothing audible to export.' });
+        return;
+      }
       const url = URL.createObjectURL(wav);
       const a = document.createElement('a');
       a.href = url;
@@ -716,7 +994,10 @@ export default function App() {
             ● REC {fmtTimeFull(recElapsed)}
           </span>
         )}
-        <span className="transport-label">Space = play / pause · Click the ruler to seek · Drag clips to move them</span>
+        <span className="transport-label">
+          Mic: {micLabel ? (micLabel.kind === 'none' ? 'No microphone found' : micLabel.label) : 'checking…'}
+        </span>
+        <span className="transport-label">Space = play / pause · Click the ruler to seek · Drag clips to move them, even to another track</span>
         <span className="save-note">{saveNote}</span>
       </div>
 
@@ -734,6 +1015,9 @@ export default function App() {
           <button className="btn" onClick={addTrack}>
             <Plus size={15} /> Add track
           </button>
+          <span className="song-title">
+            Song: <strong>{currentSong}</strong>
+          </span>
           <span className="hint">
             Drop beats or stems anywhere on the timeline, or hit the mic on a track to record vocals.
           </span>
@@ -796,10 +1080,15 @@ export default function App() {
                           onPointerDown={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
+                            // Pointer capture keeps the drag flowing even
+                            // when the pointer leaves the clip mid-drag.
+                            try { e.currentTarget.setPointerCapture(e.pointerId); } catch (err) { /* older browsers */ }
                             setSelectedTrackId(t.id);
-                            setDrag({ clipId: clip.id, trackId: t.id, startX: e.clientX, origStart: clip.start });
+                            const d = { clipId: clip.id, trackId: t.id, startX: e.clientX, origStart: clip.start };
+                            dragRef.current = d;
+                            setDrag(d);
                           }}
-                          title={`${clip.name} · ${fmtTime(clip.duration)} · drag to move`}
+                          title={`${clip.name} · ${fmtTime(clip.duration)} · drag to move, even to another track`}
                         >
                           <div className="clip-name">
                             <span>{clip.name}</span>
@@ -831,6 +1120,22 @@ export default function App() {
       </div>
 
       <div className="panels">
+        <section className="panel">
+          <h2>
+            <Music size={16} /> Songs
+            <span className="sub">open a song, or start a new one — autosaves, syncs when signed in</span>
+          </h2>
+          <SongList
+            songs={songs}
+            currentName={currentSong}
+            signedIn={!!user}
+            onOpen={openSong}
+            onNew={newSong}
+            onRename={renameSongHandler}
+            onDelete={deleteSongHandler}
+          />
+        </section>
+
         <section className="panel">
           <h2>
             <Music size={16} /> Mixer

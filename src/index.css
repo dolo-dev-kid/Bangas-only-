@@ -233,3 +233,27 @@ input[type="range"] { accent-color: var(--gold); }
 .empty-note { color: var(--muted); font-size: 13px; padding: 12px 4px; line-height: 1.5; }
 
 .save-note { font-size: 12px; color: var(--muted); margin-left: auto; }
+
+/* ---------- Songs ---------- */
+.song-title { font-size: 13px; color: var(--muted); }
+.song-title strong { color: var(--gold); }
+.song-list { display: flex; flex-direction: column; gap: 10px; }
+.song-new { display: flex; gap: 8px; }
+.song-new input, .song-rename-input {
+  flex: 1; min-width: 0; background: var(--panel-2); border: 1px solid var(--border);
+  border-radius: 8px; color: var(--text); padding: 8px 10px; font-size: 13px; outline: none;
+}
+.song-new input:focus, .song-rename-input:focus { border-color: var(--gold-dim); }
+.song-rows { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow-y: auto; }
+.song-row {
+  display: flex; align-items: center; gap: 8px; background: var(--panel-2);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+}
+.song-row.current { border-color: var(--gold-dim); background: #1c1a10; }
+.song-name {
+  flex: 1; min-width: 0; background: none; border: none; color: var(--text);
+  font-size: 13px; font-weight: 600; text-align: left; padding: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.song-name:hover { color: var(--gold-bright); }
+.song-source { font-size: 11px; color: var(--muted); flex: none; }

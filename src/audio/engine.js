@@ -214,13 +214,137 @@ export class AudioEngine {
 
 // Microphone recording with a live input level meter.
 // Returns { stop() } — stop() resolves to { blob, durationSec }.
+
+// ---------- Microphone auto-select (Wesley's rule) ----------
+// Automatically use an external mic (USB / interface / headset) when one
+// is plugged in, otherwise the built-in/default mic. No picker — the
+// choice is automatic, and the active mic is shown in one status line.
+// If no mic exists at all, recording fails fast with a clear message
+// instead of looping or crashing. If the external mic is unplugged, the
+// next take falls back to the built-in mic automatically.
+const EXTERNAL_MIC_RE =
+  /usb|interface|headset|headphones|hands-free|external|yeti|rode|focusrite|scarlett|behringer|audio-technica|blue|microphone array/i;
+
+let micStatus = { label: null, kind: 'unknown' }; // kind: 'external' | 'built-in' | 'none' | 'unknown'
+const micListeners = new Set();
+
+function notifyMicListeners() {
+  for (const cb of micListeners) {
+    try { cb({ ...micStatus }); } catch (e) { /* ignore */ }
+  }
+}
+
+export function subscribeMicStatus(cb) {
+  micListeners.add(cb);
+  return () => { micListeners.delete(cb); };
+}
+
+export function getMicStatus() {
+  return { ...micStatus };
+}
+
+function classifyMic(device) {
+  const label = (device.label || '').trim();
+  if (!label) return 'unknown';
+  if (/default/i.test(label)) return 'built-in';
+  if (EXTERNAL_MIC_RE.test(label)) return 'external';
+  return 'built-in';
+}
+
+export async function listMicrophones() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return [];
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices.filter((d) => d.kind === 'audioinput');
+  } catch (e) {
+    return [];
+  }
+}
+
+function pickFromList(mics) {
+  if (!mics.length) return null;
+  const external = mics.find((d) => classifyMic(d) === 'external');
+  const chosen = external || mics.find((d) => d.deviceId === 'default') || mics[0];
+  return {
+    deviceId: chosen.deviceId,
+    label: chosen.label || (external ? 'External microphone' : 'Default microphone'),
+    kind: external ? 'external' : 'built-in',
+  };
+}
+
+// Pick the mic for the next take: an external mic when one is detected,
+// otherwise the built-in/default mic. Returns null when this computer
+// has no microphone at all.
+export async function pickMicrophone() {
+  const mics = await listMicrophones();
+  const pick = pickFromList(mics);
+  micStatus = pick ? { label: pick.label, kind: pick.kind } : { label: null, kind: 'none' };
+  notifyMicListeners();
+  return pick;
+}
+
+let deviceChangeWired = false;
+// Listen for mics being plugged in / unplugged. Re-picks so the status
+// line stays true and the next take uses whatever is plugged in now —
+// unplugging the external mic falls back to built-in automatically.
+export function watchMicDevices() {
+  if (deviceChangeWired) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.addEventListener) return;
+  deviceChangeWired = true;
+  navigator.mediaDevices.addEventListener('devicechange', async () => {
+    const mics = await listMicrophones();
+    const pick = pickFromList(mics);
+    micStatus = pick ? { label: pick.label, kind: pick.kind } : { label: null, kind: 'none' };
+    notifyMicListeners();
+  });
+}
+
 export async function startRecording(onLevel) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     throw new Error('Microphone is not available in this browser.');
   }
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: false, noiseSuppression: false },
-  });
+  const pick = await pickMicrophone();
+  if (!pick) {
+    throw new Error('No microphone found on this computer.');
+  }
+  const constraints = { audio: { echoCancellation: false, noiseSuppression: false } };
+  if (pick.deviceId && pick.deviceId !== 'default') {
+    constraints.audio.deviceId = { exact: pick.deviceId };
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+  } catch (e) {
+    // The picked device vanished between enumerate and open — fall back
+    // to the browser default instead of failing the take. A denied
+    // permission is NOT retried: the user said no, so it stays no.
+    if (constraints.audio.deviceId && (e.name === 'NotFoundError' || e.name === 'OverconstrainedError')) {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false },
+      });
+      micStatus = { label: 'Default microphone', kind: 'built-in' };
+      notifyMicListeners();
+    } else {
+      throw e;
+    }
+  }
+  // Labels are blank until permission is granted — re-read them now so
+  // the status line shows the real mic name for this take.
+  try {
+    const track = stream.getAudioTracks()[0];
+    const settings = track && track.getSettings ? track.getSettings() : {};
+    if (settings.deviceId) {
+      const mics = await listMicrophones();
+      const match = mics.find((d) => d.deviceId === settings.deviceId);
+      if (match && match.label) {
+        micStatus = {
+          label: match.label,
+          kind: classifyMic(match) === 'external' ? 'external' : 'built-in',
+        };
+        notifyMicListeners();
+      }
+    }
+  } catch (e) { /* keep the picked label */ }
   const AC = window.AudioContext || window.webkitAudioContext;
   const ctx = new AC();
   const source = ctx.createMediaStreamSource(stream);

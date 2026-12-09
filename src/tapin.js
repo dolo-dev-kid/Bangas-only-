@@ -5,8 +5,14 @@
 //   GET  /api/auth/me        Authorization: Bearer <jwt> -> {"username": "<name>"} or 401
 //   POST /api/daw/projects   Bearer auth, {"name", "data", "updatedAt"} -> {"ok": true, ...}
 //   GET  /api/daw/projects   Bearer auth -> {"projects": [{"name", "data", "updatedAt"}, ...]}
+//   DELETE /api/daw/projects/:name  Bearer auth -> {"ok": true, "name": ...} or 404
 // The token arrives in the URL fragment from the Tap In authorize page and
 // is stored in localStorage under "tapin_token".
+//
+// Cloud calls go through fetchWithTimeout: a ~15s AbortController timeout
+// with one retry on network/abort failures. Render's free tier cold-starts
+// can hang a plain fetch forever; a timed-out autosave push must fail
+// fast and leave the local copy untouched.
 //
 // The cloud only ever carries JSON, while a DAW project holds audio Blobs
 // (recorded takes + imported beats). serializeProject() converts Blobs to
@@ -60,13 +66,37 @@ export function clearStoredToken() {
 
 // ---------- Tap In API ----------
 
-// Validate a token. Returns the username on success, null when invalid
-// (401) or unreachable. Never logs the token.
+const CLOUD_TIMEOUT_MS = 15000;
+
+// fetch with a timeout and one retry on network/abort failures only.
+// HTTP responses (including 401/404/500) are returned, never retried.
+async function fetchWithTimeout(url, options = {}, timeoutMs = CLOUD_TIMEOUT_MS, retries = 1) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } catch (e) {
+      lastErr = e;
+      if (attempt === retries) throw e;
+      // One retry: Render free-tier cold starts can drop the first call.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr;
+}
+
+// Validate a token. Returns the username on success, false when the
+// token is rejected (401/403 — session expired), null when the backend
+// is unreachable. Never logs the token.
 export async function validateToken(token) {
   try {
-    const res = await fetch(`${TAPIN_API_BASE}/api/auth/me`, {
+    const res = await fetchWithTimeout(`${TAPIN_API_BASE}/api/auth/me`, {
       headers: { Authorization: `Bearer ${token}` },
     });
+    if (res.status === 401 || res.status === 403) return false;
     if (!res.ok) return null;
     const body = await res.json();
     return body && typeof body.username === 'string' && body.username ? body.username : null;
@@ -76,7 +106,7 @@ export async function validateToken(token) {
 }
 
 export async function fetchCloudProjects(token) {
-  const res = await fetch(`${TAPIN_API_BASE}/api/daw/projects`, {
+  const res = await fetchWithTimeout(`${TAPIN_API_BASE}/api/daw/projects`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!res.ok) {
@@ -93,7 +123,7 @@ export async function fetchCloudProjects(token) {
 // Throws on any non-2xx response or network failure — callers must keep
 // working locally and never lose the local copy on a cloud failure.
 export async function saveProjectToCloud(token, name, data, updatedAt) {
-  const res = await fetch(`${TAPIN_API_BASE}/api/daw/projects`, {
+  const res = await fetchWithTimeout(`${TAPIN_API_BASE}/api/daw/projects`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -103,6 +133,24 @@ export async function saveProjectToCloud(token, name, data, updatedAt) {
   });
   if (!res.ok) {
     const err = new Error(`Cloud save failed: HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+// Delete one project from the cloud by name. Throws on any non-2xx
+// response (404 when the cloud has no copy — the local delete stands).
+export async function deleteCloudProject(token, name) {
+  const res = await fetchWithTimeout(
+    `${TAPIN_API_BASE}/api/daw/projects/${encodeURIComponent(name)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    },
+  );
+  if (!res.ok) {
+    const err = new Error(`Cloud delete failed: HTTP ${res.status}`);
     err.status = res.status;
     throw err;
   }
